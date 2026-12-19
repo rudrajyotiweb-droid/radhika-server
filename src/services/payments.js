@@ -1,8 +1,8 @@
 /**
  * Payment lifecycle shared by puja bookings, chadhava bookings and store orders.
  *
- *  startPayment()   → creates a Payment attempt + Paytm txnToken (or a mock / COD record)
- *  syncPayment()    → asks Paytm for the authoritative status and applies it
+ *  startPayment()   → creates a Payment attempt + signed PayU checkout form (or a mock / COD record)
+ *  syncPayment()    → asks PayU (verify_payment) for the authoritative status and applies it
  *  applyResult()    → idempotent state transition; side effects run exactly once
  *  refundPayment()  → full/partial refunds with an atomic guard against over-refunding
  *
@@ -10,21 +10,28 @@
  * and the reconciler job can all race safely.
  */
 import { env } from "../config/env.js";
-import { Booking, Chadhava, Coupon, CouponRedemption, InventoryLog, Order, Payment, Product, Puja } from "../models/index.js";
+import { Booking, Chadhava, Coupon, CouponRedemption, InventoryLog, Order, Payment, Product, Puja, WalletRecharge } from "../models/index.js";
 import { ApiError } from "../utils/ApiError.js";
 import { logger } from "../utils/logger.js";
 import { notifyBookingStatus, notifyOrderStatus } from "./notify.js";
-import * as paytm from "./paytm.js";
+import * as payu from "./payu.js";
+import { creditRecharge, failRecharge, reverseRechargeForRefund } from "./walletRecharge.js";
 
 const OPEN = ["Created", "Pending"];
 
 export const provider = () => env.PAYMENT_PROVIDER;
 
-const newOrderId = (code) => `${code}_${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+// PayU txnid: alphanumeric, max 25 chars (code is 12 → 12 + 8 + 4 = 24)
+const newOrderId = (code) => `${String(code).replace(/[^A-Za-z0-9]/g, "").slice(0, 12)}${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, "0")}`;
+
+const PRODUCT = { Puja: "Puja booking", Chadhava: "Chadhava offering", Store: "Store order", Wallet: "Wallet recharge" };
+const REF_MODEL = { Booking, Order, WalletRecharge };
+/** Amount to collect: bookings/orders use pricing.total, wallet recharges use payable (amount + GST). */
+const amountOf = (doc) => doc.pricing?.total ?? doc.payable;
 
 /** Creates a payment attempt for a Booking or Order and returns what the frontend needs to open checkout. */
 export async function startPayment({ kind, refType, doc, user }) {
-  const amount = doc.pricing.total;
+  const amount = amountOf(doc);
   const payment = await Payment.create({
     orderId: newOrderId(doc.code),
     kind,
@@ -37,16 +44,25 @@ export async function startPayment({ kind, refType, doc, user }) {
     provider: provider(),
     status: "Created",
   });
-  await (refType === "Booking" ? Booking : Order).updateOne({ _id: doc._id }, { $set: { payment: payment._id } });
+  await REF_MODEL[refType].updateOne({ _id: doc._id }, { $set: { payment: payment._id } });
 
   if (provider() === "mock") {
     return { provider: "mock", orderId: payment.orderId, amount, refCode: doc.code };
   }
 
   try {
-    const txnToken = await paytm.initiateTransaction({ orderId: payment.orderId, amount, custId: user._id, mobile: user.phone, email: user.email || undefined, firstName: user.name || undefined });
+    const checkout = payu.buildCheckout({
+      txnid: payment.orderId,
+      amount,
+      productinfo: `${PRODUCT[kind] ?? "Order"} ${doc.code}`,
+      firstname: user.name || doc.customerName,
+      email: user.email || undefined,
+      phone: user.phone,
+      udf1: doc.code,
+      udf2: kind,
+    });
     await Payment.updateOne({ _id: payment._id }, { $set: { status: "Pending" } });
-    return { provider: "paytm", orderId: payment.orderId, txnToken, amount, mid: env.PAYTM_MID, scriptUrl: paytm.checkoutScriptUrl(), refCode: doc.code };
+    return { provider: "payu", orderId: payment.orderId, amount, refCode: doc.code, action: checkout.action, fields: checkout.fields };
   } catch (err) {
     await Payment.updateOne({ _id: payment._id }, { $set: { status: "Failed", resultMsg: err.message } });
     throw err;
@@ -76,8 +92,8 @@ export async function createCodPayment({ doc, user }) {
 export async function syncPayment(orderId) {
   const payment = await Payment.findOne({ orderId });
   if (!payment) throw ApiError.notFound("Payment not found");
-  if (!OPEN.includes(payment.status) || payment.provider !== "paytm") return payment;
-  const result = await paytm.orderStatus(orderId);
+  if (!OPEN.includes(payment.status) || payment.provider !== "payu") return payment;
+  const result = await payu.orderStatus(orderId);
   return applyResult(payment, result);
 }
 
@@ -118,6 +134,7 @@ async function redeemCoupon(code, userId, refCode, discount) {
 }
 
 async function onCaptured(p) {
+  if (p.refType === "WalletRecharge") return creditRecharge(p);
   const now = new Date();
   if (p.refType === "Booking") {
     const b = await Booking.findOneAndUpdate(
@@ -154,6 +171,7 @@ async function onCaptured(p) {
 }
 
 async function onFailed(p) {
+  if (p.refType === "WalletRecharge") return failRecharge(p);
   const now = new Date();
   if (p.refType === "Booking") {
     await Booking.updateOne({ _id: p.ref, paymentStatus: "Pending", payment: p._id }, { $set: { status: "Payment Failed", paymentStatus: "Failed" }, $push: { history: { status: "Payment Failed", at: now, note: p.resultMsg } } });
@@ -206,20 +224,32 @@ export async function refundPayment(paymentId, { amount, reason = "", by = "Admi
   const reserved = await Payment.findOneAndUpdate({ _id: p._id, $expr: { $lte: [{ $add: ["$refundedAmount", amt] }, "$amount"] } }, { $inc: { refundedAmount: amt } }, { new: true });
   if (!reserved) throw ApiError.conflict("This payment has already been refunded");
 
-  const refId = `RF_${p.orderId}_${reserved.refunds.length + 1}`.slice(0, 50);
+  // unique per refund; PayU token id (alphanumeric)
+  const refId = `R${reserved.refunds.length + 1}${p.orderId}`.replace(/[^A-Za-z0-9]/g, "").slice(0, 30);
   let result = { status: "Success", refundId: refId, message: "Refunded" };
+  // wallet recharge: take the credited balance back out of the wallet first (full refunds only)
+  let undoWallet = null;
+  if (p.refType === "WalletRecharge") {
+    try {
+      undoWallet = await reverseRechargeForRefund(p, amt, `${refId}${Date.now().toString(36)}`);
+    } catch (err) {
+      await Payment.updateOne({ _id: p._id }, { $inc: { refundedAmount: -amt } });
+      throw err;
+    }
+  }
   try {
-    if (p.provider === "paytm") result = await paytm.refund({ orderId: p.orderId, txnId: p.txnId, refId, amount: amt });
+    if (p.provider === "payu") result = await payu.refund({ txnId: p.txnId, refId, amount: amt });
     else if (p.provider === "cod") result = { status: "Success", refundId: refId, message: "Manual refund (COD)" };
     if (result.status === "Failed") throw new ApiError(502, result.message ? `Refund failed: ${result.message}` : "Refund failed at the payment gateway", { code: "REFUND_FAILED" });
   } catch (err) {
     await Payment.updateOne({ _id: p._id }, { $inc: { refundedAmount: -amt } });
+    if (undoWallet) await undoWallet().catch((e) => logger.error({ err: e, orderId: p.orderId }, "Could not restore wallet after a failed recharge refund"));
     throw err;
   }
 
   const full = reserved.refundedAmount >= reserved.amount;
   const status = full ? "Refunded" : "Partially refunded";
   const updated = await Payment.findByIdAndUpdate(p._id, { $set: { status }, $push: { refunds: { refId, refundId: result.refundId, amount: amt, status: result.status, reason, by, message: result.message } } }, { new: true });
-  await (p.refType === "Booking" ? Booking : Order).updateOne({ _id: p.ref }, { $set: { paymentStatus: status } });
+  if (p.refType !== "WalletRecharge") await REF_MODEL[p.refType].updateOne({ _id: p.ref }, { $set: { paymentStatus: status } });
   return updated;
 }
