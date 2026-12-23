@@ -20,6 +20,8 @@ const img = z.string().trim().max(1000);
 const qa = z.object({ q: str(500).default(""), a: str(5000).default("") });
 const seo = z.object({ title: str(200).default(""), desc: str(500).default("") });
 const date = z.coerce.date();
+/** A required date whose missing/invalid message names the field for the admin. */
+const reqDate = (message) => z.coerce.date({ errorMap: () => ({ message }) });
 const ensureSlug = (body, field = "title") => (body.slug || !body[field] ? body : { ...body, slug: slugify(body[field]) });
 
 /* ───────── Temples ───────── */
@@ -83,18 +85,27 @@ r.use(
 );
 
 /* ───────── Pujas ───────── */
-const pkgSchema = z.object({ key: str(60).optional(), id: str(60).optional(), name: str(100).min(2), persons: z.number().int().min(1).max(20), price: z.number().int().min(1).max(1_000_000), strike: z.number().int().min(0).max(2_000_000).optional().nullable(), popular: z.boolean().default(false), desc: str(500).default("") });
+const pkgSchema = z.object({
+  key: str(60).optional(),
+  id: str(60).optional(),
+  name: str(100).min(2, "Package name is required (at least 2 characters)"),
+  persons: z.number({ invalid_type_error: "Persons must be a number" }).int("Persons must be a whole number").min(1, "Persons must be between 1 and 20").max(20, "Persons must be between 1 and 20"),
+  price: z.number({ invalid_type_error: "Price must be a number" }).int("Price must be a whole number").min(1, "Price must be at least ₹1").max(1_000_000, "Price can be at most ₹10,00,000"),
+  strike: z.number().int().min(0).max(2_000_000).optional().nullable(),
+  popular: z.boolean().default(false),
+  desc: str(500).default(""),
+});
 
 const pujaSchema = z.object({
   slug: zSlug.optional(),
-  title: str(200).min(3),
+  title: str(200).min(3, "Title must be at least 3 characters"),
   subtitle: str(300).default(""),
   ribbon: str(60).default(""),
   deity: str(40).default(""),
   purposes: z.array(str(40)).max(12).default([]),
   temple: zId.optional().nullable(),
-  date,
-  cutoff: date,
+  date: reqDate("Choose the puja date & time"),
+  cutoff: reqDate("Choose the booking cutoff"),
   tithi: str(200).default(""),
   images: z.array(img).max(30).default([]),
   devotees: z.number().int().min(0).default(0),
@@ -238,13 +249,22 @@ export async function cancelAndRefund(match, reason, by) {
 }
 
 /* ───────── Chadhava ───────── */
-const chadhavaItem = z.object({ key: str(60).optional(), id: str(60).optional(), name: str(100).min(2), price: z.number().int().min(1).max(1_000_000), image: img.default(""), desc: str(500).default(""), limit: z.number().int().min(0).default(0), sold: z.number().int().min(0).optional() });
+const chadhavaItem = z.object({
+  key: str(60).optional(),
+  id: str(60).optional(),
+  name: str(100).min(2, "Item name is required (at least 2 characters)"),
+  price: z.number({ invalid_type_error: "Price must be a number" }).int("Price must be a whole number").min(1, "Price must be at least ₹1").max(1_000_000, "Price can be at most ₹10,00,000"),
+  image: img.default(""),
+  desc: str(500).default(""),
+  limit: z.number({ invalid_type_error: "Limit must be a number" }).int("Limit must be a whole number").min(0, "Limit must be 0 (no limit) or more").default(0),
+  sold: z.number().int().min(0).optional(),
+});
 const chadhavaSchema = z.object({
   slug: zSlug.optional(),
-  title: str(200).min(3),
+  title: str(200).min(3, "Title must be at least 3 characters"),
   subtitle: str(300).default(""),
   temple: zId.optional().nullable(),
-  date,
+  date: reqDate("Choose the offering date & time"),
   cutoff: date.optional().nullable(),
   tithi: str(200).default(""),
   image: img.default(""),
