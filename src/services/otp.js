@@ -3,6 +3,7 @@ import { OtpRequest } from "../models/index.js";
 import { ApiError } from "../utils/ApiError.js";
 import { logger } from "../utils/logger.js";
 import * as mc from "./messageCentral.js";
+import { getOtpConfig } from "./otpConfig.js";
 
 const RESEND_COOLDOWN_S = 30;
 const MAX_SENDS_PER_HOUR = 5;
@@ -28,8 +29,9 @@ export async function requestOtp(phone) {
     throw ApiError.tooMany("Too many OTP requests for this number. Please try again in an hour.", { code: "OTP_LIMIT" });
   }
 
+  const { provider, length } = await getOtpConfig();
   let verificationId = null;
-  if (env.OTP_PROVIDER === "messagecentral") {
+  if (provider === "messagecentral") {
     ({ verificationId } = await mc.sendOtp(phone));
   } else {
     logger.warn(`[DEV OTP] ${phone} → ${env.OTP_DEV_CODE}`);
@@ -39,7 +41,7 @@ export async function requestOtp(phone) {
     { phone },
     {
       $set: {
-        provider: env.OTP_PROVIDER,
+        provider,
         verificationId,
         attempts: 0,
         lastSentAt: now,
@@ -51,7 +53,7 @@ export async function requestOtp(phone) {
     { upsert: true },
   );
 
-  return { resendIn: RESEND_COOLDOWN_S, length: env.OTP_LENGTH, ...(env.OTP_PROVIDER === "console" ? { devHint: "Development mode: use the OTP shown in the server log" } : {}) };
+  return { resendIn: RESEND_COOLDOWN_S, length, ...(provider === "console" ? { devHint: "Development mode: use the OTP shown in the server log" } : {}) };
 }
 
 /** Verifies an OTP; consumes the request on success. */
@@ -66,7 +68,7 @@ export async function verifyOtp(phone, code) {
   if (reqDoc.provider === "messagecentral") {
     if (!reqDoc.verificationId) throw ApiError.badRequest("Please request a new OTP.", { code: "OTP_EXPIRED" });
     await mc.validateOtp(phone, reqDoc.verificationId, code);
-  } else if (code !== env.OTP_DEV_CODE) {
+  } else if (env.isProd || code !== env.OTP_DEV_CODE) {
     throw ApiError.badRequest("Incorrect OTP. Please check and try again.", { code: "OTP_WRONG" });
   }
 

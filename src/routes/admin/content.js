@@ -7,6 +7,8 @@ import { validate, zId, zIdParam, zPage, zSlug } from "../../middleware/validate
 import { audit } from "../../services/audit.js";
 import { deleteByKey, listMedia, saveUpload } from "../../services/media.js";
 import { broadcast, notifyUser } from "../../services/notify.js";
+import { checkCredentials } from "../../services/messageCentral.js";
+import { getOtpConfig, otpStatus, saveOtpConfig } from "../../services/otpConfig.js";
 import { DEFAULT_SITE, getHome, getSite, setSetting } from "../../services/settings.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { pageMeta, paging, slugify } from "../../utils/helpers.js";
@@ -173,7 +175,7 @@ const siteSchema = z.object({
 
 r.get("/settings", allow(), async (_req, res) => {
   const site = await getSite();
-  res.json({ data: { ...site, integrations: integrationStatus() } });
+  res.json({ data: { ...site, integrations: await integrationStatus() } });
 });
 r.put("/settings", allow(), validate({ body: siteSchema }), async (req, res) => {
   const current = await getSite();
@@ -181,15 +183,34 @@ r.put("/settings", allow(), validate({ body: siteSchema }), async (req, res) => 
   for (const [k, v] of Object.entries(req.valid.body)) next[k] = Array.isArray(v) ? v : { ...(current[k] ?? DEFAULT_SITE[k] ?? {}), ...v };
   const value = await setSetting("site", next);
   await audit(req, "Changed settings", Object.keys(req.valid.body).join(", "));
-  res.json({ data: { ...value, integrations: integrationStatus() } });
+  res.json({ data: { ...value, integrations: await integrationStatus() } });
 });
 
-/** Which gateways are configured (secrets stay in .env, never sent to the browser). */
-function integrationStatus() {
+/** Message Central credentials. An empty authToken keeps the current one. */
+const otpBody = z.object({
+  provider: z.enum(["messagecentral", "console"]),
+  customerId: z.string().trim().regex(/^[A-Za-z0-9-]{3,60}$/, "Enter the Customer ID from Message Central (e.g. C-XXXXXXXX)"),
+  authToken: z.string().trim().max(2000).regex(/^[\x21-\x7e]*$/, "The auth token cannot contain spaces").default(""),
+  flowType: z.enum(["SMS", "WHATSAPP"]),
+});
+r.put("/settings/otp", allow(), validate({ body: otpBody }), async (req, res) => {
+  const body = req.valid.body;
+  if (env.isProd && body.provider === "console") throw ApiError.badRequest("Test mode is not allowed on the live server");
+  const current = await getOtpConfig();
+  const next = { ...current, ...body, authToken: body.authToken || current.authToken };
+  if (!next.authToken) throw ApiError.badRequest("Enter the Message Central auth token");
+  if (body.provider === "messagecentral") await checkCredentials(next);
+  await saveOtpConfig(next);
+  await audit(req, "Changed OTP settings", "Message Central", { provider: body.provider, customerId: body.customerId, flowType: body.flowType, tokenChanged: !!body.authToken });
+  res.json({ data: await otpStatus() });
+});
+
+/** Which gateways are configured (secrets are never sent to the browser). */
+async function integrationStatus() {
   const mask = (s) => (s ? `${s.slice(0, 4)}••••${s.slice(-2)}` : "");
   return {
     payments: { provider: env.PAYMENT_PROVIDER, key: mask(env.PAYU_KEY), mode: env.PAYU_MODE, paymentUrl: payuPaymentUrl(), callbackUrl: payuCallbackUrl() },
-    otp: { provider: env.OTP_PROVIDER, customerId: mask(env.MESSAGE_CENTRAL_CUSTOMER_ID), flowType: env.MESSAGE_CENTRAL_FLOW_TYPE, length: env.OTP_LENGTH },
+    otp: await otpStatus(),
   };
 }
 

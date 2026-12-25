@@ -26,11 +26,11 @@ First admin login: `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` from `.env`. **Cha
 
 ## Going live: Message Central + PayU
 
-Both run in a safe test mode until you add keys (production refuses to start in test mode):
+Both run in a safe test mode until you add keys (production never uses the test OTP and refuses to start with mock payments):
 
 | Feature | Test mode (`.env`) | Live |
 |---|---|---|
-| OTP | `OTP_PROVIDER=console` — the OTP is `OTP_DEV_CODE` (default `123456`) and is printed in the server log | `OTP_PROVIDER=messagecentral` + `MESSAGE_CENTRAL_CUSTOMER_ID`, `MESSAGE_CENTRAL_PASSWORD` (plain password; it is Base64-encoded for you). `MESSAGE_CENTRAL_FLOW_TYPE=SMS` or `WHATSAPP`. |
+| OTP | Until credentials are saved, a development server uses the fixed `OTP_DEV_CODE` (default `123456`) and prints it in the log | Admin → Settings → Payments & OTP: Message Central Customer ID + auth token (`MC_…`). Stored in the database (token encrypted with `DATA_ENC_KEY`), never in `.env`; changes apply without a restart. |
 | Payments | `PAYMENT_PROVIDER=mock` — the site shows a "TEST MODE" confirm dialog instead of a gateway | `PAYMENT_PROVIDER=payu` + `PAYU_KEY`, `PAYU_SALT` (Salt **version 1**) and `PAYU_MODE` (`test` → test.payu.in, `production` → secure.payu.in; test and live keys are different). |
 
 PayU flow (Hosted Checkout): checkout returns signed form fields (SHA-512 hash; the salt never leaves the server) → the browser POSTs them to PayU's `_payment` page → PayU posts the result to `/api/v1/payments/payu/callback` (used as both `surl` and `furl`; the reverse hash is checked) → the API asks PayU's **`verify_payment` API** (the source of truth) and checks the amount before marking anything paid, then redirects the devotee to the site's `/payment/status` page. A background job every 5 minutes re-checks payments that never got a callback (closed tab, lost network), expires abandoned ones after 3 hours, and polls pending refunds. Refunds use `cancel_refund_transaction`. `API_PUBLIC_URL` must be the public HTTPS URL of this API so PayU can reach the callback, and `CLIENT_URL` must be the website so the devotee is sent back to it.

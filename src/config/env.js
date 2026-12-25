@@ -43,14 +43,9 @@ const schema = z
     // Test-only: length of a billing "minute" in ms (lets the simulator run quickly). Ignored in production.
     CONSULT_MINUTE_MS: z.coerce.number().int().min(1000).max(60_000).optional(),
 
-    OTP_PROVIDER: z.enum(["messagecentral", "console"]).default("console"),
+    // Message Central credentials are not here: Admin → Settings → Payments & OTP (database)
     OTP_LENGTH: z.coerce.number().int().min(4).max(8).default(6),
     OTP_DEV_CODE: z.string().regex(/^\d{4,8}$/).default("123456"),
-    MESSAGE_CENTRAL_CUSTOMER_ID: z.string().optional().default(""),
-    MESSAGE_CENTRAL_PASSWORD: z.string().optional().default(""),
-    MESSAGE_CENTRAL_EMAIL: z.string().optional().default(""),
-    MESSAGE_CENTRAL_COUNTRY_CODE: z.string().regex(/^\d{1,4}$/).default("91"),
-    MESSAGE_CENTRAL_FLOW_TYPE: z.enum(["SMS", "WHATSAPP"]).default("SMS"),
 
     PAYMENT_PROVIDER: z.enum(["payu", "mock"]).default("mock"),
     PAYU_MODE: z.enum(["test", "production"]).default("test"),
@@ -72,11 +67,8 @@ const schema = z
   })
   .superRefine((e, ctx) => {
     const prod = e.NODE_ENV === "production";
-    if (e.OTP_PROVIDER === "messagecentral" && (!e.MESSAGE_CENTRAL_CUSTOMER_ID || !e.MESSAGE_CENTRAL_PASSWORD))
-      ctx.addIssue({ code: "custom", path: ["MESSAGE_CENTRAL_CUSTOMER_ID"], message: "MESSAGE_CENTRAL_CUSTOMER_ID and MESSAGE_CENTRAL_PASSWORD are required when OTP_PROVIDER=messagecentral" });
     if (e.PAYMENT_PROVIDER === "payu" && (!e.PAYU_KEY || !e.PAYU_SALT))
       ctx.addIssue({ code: "custom", path: ["PAYU_KEY"], message: "PAYU_KEY and PAYU_SALT are required when PAYMENT_PROVIDER=payu" });
-    if (prod && e.OTP_PROVIDER === "console") ctx.addIssue({ code: "custom", path: ["OTP_PROVIDER"], message: "OTP_PROVIDER=console is not allowed in production" });
     if (e.JWT_ASTRO_SECRET && e.JWT_ASTRO_SECRET.length < 32) ctx.addIssue({ code: "custom", path: ["JWT_ASTRO_SECRET"], message: "JWT_ASTRO_SECRET must be at least 32 characters" });
     if (prod && !e.JWT_ASTRO_SECRET) ctx.addIssue({ code: "custom", path: ["JWT_ASTRO_SECRET"], message: "JWT_ASTRO_SECRET is required in production" });
     if (e.JWT_ASTRO_SECRET && [e.JWT_ACCESS_SECRET, e.JWT_REFRESH_SECRET, e.JWT_ADMIN_SECRET].includes(e.JWT_ASTRO_SECRET))

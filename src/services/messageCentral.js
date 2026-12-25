@@ -2,21 +2,17 @@
  * Message Central — VerifyNow OTP API
  * Docs: https://www.messagecentral.com/product/verify-now/api
  *
- *  1. GET  /auth/v1/authentication/token?customerId&key(base64 password)&scope=NEW → { token }
- *  2. POST /verification/v3/send?countryCode&customerId&flowType&mobileNumber&otpLength   (header authToken) → data.verificationId
- *  3. GET  /verification/v3/validateOtp?countryCode&mobileNumber&verificationId&customerId&code&flowType (header authToken)
+ *  The static auth token (MC_…) from the dashboard is sent as the authToken header.
+ *  1. POST /verification/v3/send?countryCode&customerId&flowType&mobileNumber&otpLength → data.verificationId
+ *  2. GET  /verification/v3/validateOtp?countryCode&mobileNumber&verificationId&customerId&code&flowType
  *        → data.verificationStatus === "VERIFICATION_COMPLETED"
  */
-import { env } from "../config/env.js";
 import { ApiError } from "../utils/ApiError.js";
 import { fetchWithTimeout, safeJson } from "../utils/helpers.js";
 import { logger } from "../utils/logger.js";
+import { getOtpConfig } from "./otpConfig.js";
 
 const BASE = "https://cpaas.messagecentral.com";
-const TOKEN_TTL = 6 * 60 * 60 * 1000; // refresh the auth token every 6 hours (or on auth failure)
-
-let cached = { token: null, at: 0 };
-let inflight = null;
 
 const ERRORS = {
   400: [400, "Invalid request to the OTP service"],
@@ -37,72 +33,38 @@ function mapError(code, fallbackMsg) {
   return new ApiError(status, msg, { code: `OTP_${code ?? "UPSTREAM"}` });
 }
 
-async function getToken(force = false) {
-  if (!force && cached.token && Date.now() - cached.at < TOKEN_TTL) return cached.token;
-  if (inflight) return inflight;
-
-  inflight = (async () => {
-    const qs = new URLSearchParams({
-      customerId: env.MESSAGE_CENTRAL_CUSTOMER_ID,
-      key: Buffer.from(env.MESSAGE_CENTRAL_PASSWORD, "utf8").toString("base64"),
-      scope: "NEW",
-      country: env.MESSAGE_CENTRAL_COUNTRY_CODE,
-    });
-    if (env.MESSAGE_CENTRAL_EMAIL) qs.set("email", env.MESSAGE_CENTRAL_EMAIL);
-    let res;
-    try {
-      res = await fetchWithTimeout(`${BASE}/auth/v1/authentication/token?${qs}`, { headers: { accept: "*/*" } });
-    } catch (err) {
-      logger.error({ err: err.message }, "Message Central token request failed");
-      throw ApiError.unavailable("OTP service is unreachable. Please try again.");
-    }
-    const json = await safeJson(res);
-    if (!res.ok || !json?.token) {
-      logger.error({ status: res.status, body: json }, "Message Central token rejected");
-      throw ApiError.unavailable("OTP service is not available right now. Please try again later.");
-    }
-    cached = { token: json.token, at: Date.now() };
-    return json.token;
-  })();
-
+/** Calls an endpoint with the saved auth token. */
+async function call(cfg, path, params, method) {
+  if (!cfg.customerId || !cfg.authToken) {
+    logger.error("Message Central is not set up. Add the Customer ID and auth token in Admin → Settings → Payments & OTP.");
+    throw ApiError.unavailable("OTP service is not set up yet. Please try again later.", { code: "OTP_NOT_CONFIGURED" });
+  }
+  let res;
   try {
-    return await inflight;
-  } finally {
-    inflight = null;
+    res = await fetchWithTimeout(`${BASE}${path}?${new URLSearchParams(params)}`, { method, headers: { authToken: cfg.authToken, accept: "*/*" } });
+  } catch (err) {
+    logger.error({ err: err.message, path }, "Message Central request failed");
+    throw ApiError.unavailable("OTP service is unreachable. Please try again.");
   }
-}
-
-/** Calls an endpoint with the cached token, retrying once with a fresh token on auth failure. */
-async function call(path, params, method) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const token = await getToken(attempt > 0);
-    let res;
-    try {
-      res = await fetchWithTimeout(`${BASE}${path}?${new URLSearchParams(params)}`, { method, headers: { authToken: token, accept: "*/*" } });
-    } catch (err) {
-      logger.error({ err: err.message, path }, "Message Central request failed");
-      throw ApiError.unavailable("OTP service is unreachable. Please try again.");
-    }
-    const json = await safeJson(res);
-    if ((res.status === 401 || res.status === 403) && attempt === 0) {
-      cached = { token: null, at: 0 };
-      continue;
-    }
-    return { res, json };
+  if (res.status === 401 || res.status === 403) {
+    logger.error({ status: res.status, path }, "Message Central rejected the credentials");
+    throw ApiError.unavailable("OTP service is not available right now. Please try again later.", { code: "OTP_AUTH" });
   }
-  throw ApiError.unavailable("OTP service authentication failed");
+  return { res, json: await safeJson(res) };
 }
 
 /** Sends an OTP. Returns { verificationId, timeout }. */
 export async function sendOtp(phone10) {
+  const cfg = await getOtpConfig();
   const { res, json } = await call(
+    cfg,
     "/verification/v3/send",
     {
-      countryCode: env.MESSAGE_CENTRAL_COUNTRY_CODE,
-      customerId: env.MESSAGE_CENTRAL_CUSTOMER_ID,
-      flowType: env.MESSAGE_CENTRAL_FLOW_TYPE,
+      countryCode: cfg.countryCode,
+      customerId: cfg.customerId,
+      flowType: cfg.flowType,
       mobileNumber: phone10,
-      otpLength: String(env.OTP_LENGTH),
+      otpLength: String(cfg.length),
     },
     "POST",
   );
@@ -116,15 +78,17 @@ export async function sendOtp(phone10) {
 
 /** Validates an OTP. Resolves true on success, throws ApiError otherwise. */
 export async function validateOtp(phone10, verificationId, code) {
+  const cfg = await getOtpConfig();
   const { res, json } = await call(
+    cfg,
     "/verification/v3/validateOtp",
     {
-      countryCode: env.MESSAGE_CENTRAL_COUNTRY_CODE,
+      countryCode: cfg.countryCode,
       mobileNumber: phone10,
       verificationId,
-      customerId: env.MESSAGE_CENTRAL_CUSTOMER_ID,
+      customerId: cfg.customerId,
       code,
-      flowType: env.MESSAGE_CENTRAL_FLOW_TYPE,
+      flowType: cfg.flowType,
     },
     "GET",
   );
@@ -132,4 +96,14 @@ export async function validateOtp(phone10, verificationId, code) {
   if (Number(rc) === 200 && json?.data?.verificationStatus === "VERIFICATION_COMPLETED") return true;
   logger.info({ status: res.status, code: rc, vs: json?.data?.verificationStatus }, "Message Central OTP not verified");
   throw mapError(Number(rc) === 200 ? 700 : rc, json?.message);
+}
+
+/** Checks an auth token without sending an SMS: a dummy validation is answered with 401/403 only when the token is wrong. */
+export async function checkCredentials(cfg) {
+  try {
+    await call(cfg, "/verification/v3/validateOtp", { countryCode: cfg.countryCode, mobileNumber: "9000000000", verificationId: "1", customerId: cfg.customerId, code: "000000", flowType: cfg.flowType }, "GET");
+  } catch (err) {
+    if (err.code === "OTP_AUTH") throw ApiError.badRequest("Message Central rejected this auth token. Copy it again from the Message Central dashboard.", { code: "OTP_AUTH" });
+    throw err;
+  }
 }

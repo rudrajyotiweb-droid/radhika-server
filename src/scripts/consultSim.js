@@ -17,7 +17,6 @@ Object.assign(process.env, {
   NODE_ENV: "test",
   MONGODB_URI: replSet.getUri("rjsim"),
   PAYMENT_PROVIDER: "mock",
-  OTP_PROVIDER: "console",
   OTP_DEV_CODE: "123456",
   OTP_LENGTH: "6",
   LOG_LEVEL: process.env.SIM_LOG ?? "fatal",

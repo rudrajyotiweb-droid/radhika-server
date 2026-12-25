@@ -5,6 +5,7 @@ import { startJobs, stopJobs } from "./jobs/reconcile.js";
 import { startConsultJobs, stopConsultJobs } from "./jobs/consult.js";
 import { attachRealtime } from "./realtime/index.js";
 import { clearAllTimers } from "./services/consult.js";
+import { otpStatus } from "./services/otpConfig.js";
 import { logger } from "./utils/logger.js";
 
 // Last-resort guards: log and keep serving instead of crashing on a stray promise.
@@ -26,8 +27,9 @@ async function start() {
     process.exit(1);
   }
 
+  const otp = await otpStatus();
   server = app.listen(env.PORT, () => {
-    logger.info(`API ready on http://localhost:${env.PORT}  (env=${env.NODE_ENV}, otp=${env.OTP_PROVIDER}, payments=${env.PAYMENT_PROVIDER})`);
+    logger.info(`API ready on http://localhost:${env.PORT}  (env=${env.NODE_ENV}, otp=${otp.configured || otp.provider === "console" ? otp.provider : "NOT SET UP (Admin → Settings → Payments & OTP)"}, payments=${env.PAYMENT_PROVIDER})`);
   });
   server.on("error", (err) => {
     logger.fatal({ err: err.message }, err.code === "EADDRINUSE" ? `Port ${env.PORT} is already in use` : "Server error");
